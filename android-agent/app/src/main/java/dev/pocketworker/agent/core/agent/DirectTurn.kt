@@ -1,0 +1,109 @@
+package dev.pocketworker.agent.core.agent
+
+import dev.pocketworker.agent.core.accessibility.NamedApps
+import dev.pocketworker.agent.R
+import dev.pocketworker.agent.core.accessibility.Observation
+import dev.pocketworker.agent.core.accessibility.clearCenter
+import dev.pocketworker.agent.core.accessibility.clickControl
+import dev.pocketworker.agent.core.accessibility.isDraftLabel
+import dev.pocketworker.agent.core.accessibility.isPublishLabel
+import dev.pocketworker.agent.core.accessibility.writingLabel
+import dev.pocketworker.agent.tr
+import org.json.JSONArray
+import org.json.JSONObject
+
+internal class DirectTurn(private val view: Observation, private val app: String?, private val phoneApps: Map<String, String>? = null,
+    pointAtBody: Boolean = false) {
+    private val controls = linkedMapOf<String, Pair<String, String>>()
+    private val text = linkedSetOf<String>()
+    private val inApp = if (phoneApps == null) view.pkg == app else view.pkg in phoneApps
+    private val approvalButton = Regex("승인(?:하고 계속)?|approve(?: and continue)?",RegexOption.IGNORE_CASE)
+
+    init {
+        val nodes = view.body.optJSONArray("nodes") ?: JSONArray()
+        val items = (0 until nodes.length()).map(nodes::getJSONObject)
+        val clickable = items.filter { it.optBoolean("clickable") }.map { it.getString("id") }.toSet()
+        val editors = items.filter { it.optBoolean("editable") }.map { it.getString("id") }.toSet()
+        val bodyId = view.bodyAnchor?.id
+        val candidates = linkedMapOf<String, Pair<String,String>>()
+        if (inApp) for (item in items) {
+            val id = item.getString("id")
+            if ((id != bodyId && !view.clearCenter(id)) || view.nodes[id]?.isEnabled==false) continue
+            val field = id == bodyId || id in editors
+            if (id!=bodyId && (if (field) editors.any { it.startsWith("$id.") } else editors.any { id.startsWith("$it.") })) continue
+            val label = if (field) {
+                val n=view.nodes[id]
+                n?.hintText?.toString().orEmpty().ifBlank { n?.labeledBy?.text?.toString().orEmpty() }
+                    .ifBlank { if(id==bodyId) tr(R.string.post_body) else n?.let(::writingLabel).orEmpty() }
+                    .ifBlank { item.optString("description").takeUnless { it == item.optString("text") }.orEmpty() }.ifBlank {
+                    item.optString("resourceId").substringAfterLast('/').ifBlank { "Text field" }
+                }
+            } else if (id in clickable) {
+                view.clickControl(id)?.label ?: continue
+            } else {
+                if (clickable.any { id.startsWith("$it.") }) continue
+                item.optString("text").ifBlank { item.optString("description") }
+            }
+            if (label.isBlank() || approvalButton.matches(label.trim())) continue
+            if (field || id in clickable) {
+                candidates[id]=(if (field) "field" else "tap") to label.take(80)
+            } else if (text.size<8) text.add(label.take(100))
+        }
+        val offered = if (candidates.size<=32) candidates.entries.toList() else candidates.entries.sortedBy {
+            val (kind,label)=it.value
+            if (kind=="field" || isDraftLabel(label) || isPublishLabel(label)) 0 else 1
+        }.take(32)
+        for ((id,control) in offered) controls[id]=control
+    }
+
+    private val bodyField = view.bodyAnchor?.id?.takeIf { controls[it]?.first == "field" }
+    private val visualBody = pointAtBody && inApp && phoneApps != null && view.cursorBody != null
+    private val cursorBodyOffered = inApp && phoneApps != null && view.cursorBody != null && (bodyField == null || visualBody)
+
+    fun packet() = JSONObject().put("turnId",view.id).put("inApp",inApp).put("text",JSONArray(text.toList()))
+        .put("controls",JSONArray(controls.filterKeys { !visualBody || it != bodyField }.map { (id, value) ->
+            JSONObject().put("id",id).put("kind",value.first).put("label",value.second)
+        })).apply {
+            if (cursorBodyOffered) put("bodyInput", true)
+            if (phoneApps != null && inApp) put("currentApp", phoneApps.getValue(view.pkg))
+            if (phoneApps != null && !inApp) put("apps", JSONArray(NamedApps.chooser(phoneApps)))
+        }
+
+    fun action(raw: JSONObject, localized: (Int) -> String): JSONObject {
+        val out = JSONObject()
+        val type = raw.getString("type")
+        val status = when (type) {
+            "OPEN" -> { require(phoneApps == null && !inApp); out.put("type","LAUNCH_APP").put("package",requireNotNull(app)); R.string.direct_open }
+            "OPEN_APP" -> {
+                val pkg = NamedApps.resolveExact(raw.getString("name"), requireNotNull(phoneApps))
+                if (pkg == null) {
+                    out.put("type","WAIT").put("ms",100)
+                    R.string.direct_app_unavailable
+                } else {
+                    out.put("type","LAUNCH_APP").put("package",pkg)
+                    R.string.direct_open
+                }
+            }
+            "HOME" -> { require(phoneApps != null && inApp); out.put("type",type); R.string.direct_home }
+            "TYPE_BODY" -> {
+                require(cursorBodyOffered)
+                if (bodyField == null) out.put("type", type) else out.put("type","TYPE").put("nodeId",bodyField)
+                out.put("text",raw.getString("text"))
+                R.string.direct_body
+            }
+            "CLICK", "TYPE" -> {
+                val id = raw.getString("nodeId")
+                require(inApp && controls[id]?.first == if (type=="TYPE") "field" else "tap")
+                out.put("type",type).put("nodeId",id)
+                if (type=="TYPE") out.put("text",raw.getString("text"))
+                if (type=="TYPE") R.string.direct_type else R.string.direct_click
+            }
+            "SCROLL" -> { require(inApp); out.put("type",type).put("dir",raw.getString("dir")); R.string.direct_scroll }
+            "BACK" -> { require(inApp); out.put("type",type); R.string.direct_back }
+            "REFRESH" -> { out.put("type","WAIT").put("ms",100); R.string.direct_refresh }
+            "DONE" -> { out.put("type",type).put("result",raw.getString("result")); R.string.direct_done }
+            else -> throw IllegalArgumentException("Invalid direct action")
+        }
+        return out.put("display_status",localized(status))
+    }
+}

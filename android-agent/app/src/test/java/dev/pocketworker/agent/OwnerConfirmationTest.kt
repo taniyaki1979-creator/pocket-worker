@@ -1,0 +1,151 @@
+package dev.pocketworker.agent
+
+import dev.pocketworker.agent.core.accessibility.isRewardAction
+import dev.pocketworker.agent.core.accessibility.needsOwnerForButton
+import dev.pocketworker.agent.core.accessibility.protectedPane
+import dev.pocketworker.agent.core.accessibility.protectedResource
+import dev.pocketworker.agent.core.accessibility.buttonRisk
+import dev.pocketworker.agent.core.accessibility.ControlRisk
+import dev.pocketworker.agent.core.accessibility.verifiedRewardRow
+import dev.pocketworker.agent.core.accessibility.ordinaryNavigation
+import org.junit.Assert.*
+import org.junit.Test
+
+class OwnerConfirmationTest {
+    @Test fun payBrandCannotClearAnOrdinaryPaymentButton() {
+        for (label in listOf("N Pay","Pay","N Pay 결제","N Pay 구매 쿠폰 15원","N Pay 보험 보러가기",
+            "N Pay 15원 송금","N Pay 쿠폰 15원 본인 인증","N Pay 쿠폰 15원 개인정보"))
+            assertEquals(label,ControlRisk.PROTECTED,buttonRisk(label,false))
+        assertEquals(ControlRisk.AMOUNT,buttonRisk("N Pay 쿠폰",true))
+        assertEquals(ControlRisk.AMOUNT,buttonRisk("N Pay 15원 보러가기",true))
+    }
+
+    @Test fun rewardsOnCouponAndVisitCardsNeedOneSmallCreditAndNoCommitment() {
+        for (label in listOf("쿠폰 15원", "N Pay 쿠폰 카드 15원", "코인 1원", "🪙 15 원", "15원\n보러가기", "보러 가기 100원")) {
+            assertTrue(label,verifiedRewardRow(label,emptyList(),benefits=true))
+            assertFalse(label,verifiedRewardRow(label,emptyList()))
+        }
+        assertTrue(verifiedRewardRow("15원",listOf("쿠폰"),benefits=true))
+        assertTrue(verifiedRewardRow("보러가기",listOf("15원"),benefits=true))
+        assertTrue(verifiedRewardRow("15원",listOf("N Pay 쿠폰 15원"),benefits=true))
+        assertEquals(ControlRisk.AMOUNT,buttonRisk("N Pay 쿠폰 15원",true))
+        for (label in listOf("쿠폰 0원","쿠폰 101원","쿠폰 1,015원","쿠폰 1.5원","쿠폰 -15원","15원","쿠폰 15원 30원",
+            "가입 후 쿠폰 15원","쿠폰 15원 결제","보험 15원 보러가기","무료 보험 쿠폰 15원","차량 구매 15원 보러가기",
+            "15원 할인 쿠폰","15원 보러가기 가격","동의 쿠폰 15원","개인정보 입력 15원 보러가기","쿠폰 15원 사용")) {
+            assertFalse(label,verifiedRewardRow(label,emptyList(),benefits=true))
+        }
+        for (other in listOf("보험","결제","포인트 사용","30원","구매","개인정보 수집","로그인","인증")) {
+            assertFalse(other,verifiedRewardRow("쿠폰 15원",listOf(other),benefits=true))
+        }
+    }
+
+    @Test fun aClickPillMayPrecedeFollowOrSplitOneRewardLine() {
+        for (row in listOf("클릭하고\n15원 받기\n클릭","클릭\n클릭하고 15원 받기",
+            "클릭하고 클릭 15원 받기","15원 받기 클릭","클릭하고 100원 받기 클릭")) {
+            assertTrue(row, verifiedRewardRow(row, emptyList()))
+        }
+        assertTrue(verifiedRewardRow("클릭",listOf("클릭하고","15원 받기","클릭")))
+        assertTrue(verifiedRewardRow("",listOf("클릭하고 15원 받기")))
+        for (row in listOf("클릭하고 101원 받기 클릭","클릭하고 15원 받기 클릭 10원",
+            "구매하고 15원 받기 클릭","클릭하고 15원 받기 클릭 알림받기","포인트 사용 15원 받기 클릭")) {
+            assertFalse(row,verifiedRewardRow(row,emptyList()))
+        }
+        assertFalse(verifiedRewardRow("클릭",listOf("상품 15원")))
+        assertFalse(verifiedRewardRow("결제",listOf("클릭하고 15원 받기")))
+        assertFalse(verifiedRewardRow("클릭 30",listOf("클릭하고 15원 받기")))
+        assertFalse(verifiedRewardRow("클릭하고 15원 받기 클릭",listOf("클릭하고 30원 받기")))
+    }
+
+    @Test fun navigationRequiresAnExactNameOrIdAndTabsBelongAtTheBottom() {
+        for (label in listOf("닫기","X","×","팝업 닫기 버튼","Close","취소","Cancel","오늘 하루 보지 않기",
+            "다시 보지 않기","7일간 보지 않기","오늘은 그만 보기","Don't show again"))
+            assertTrue(label,ordinaryNavigation(label,null,false))
+        assertFalse(ordinaryNavigation("구매 취소",null,false))
+        assertFalse(ordinaryNavigation("다시 보지 않기 및 가입",null,false))
+        assertFalse(ordinaryNavigation("로그인 취소",null,false))
+        assertTrue(ordinaryNavigation(null,"btn_close",false))
+        assertTrue(ordinaryNavigation("혜택 탭",null,true))
+        assertFalse(ordinaryNavigation("혜택 탭",null,false))
+        assertFalse(ordinaryNavigation("주문 취소",null,true))
+        assertFalse(ordinaryNavigation("결제하기","btn_close",true))
+        assertFalse(ordinaryNavigation("취소","btn_payment",true))
+        assertFalse(ordinaryNavigation("클릭",null,true))
+    }
+
+    @Test fun onlyRecognizedRewardCaptionsExemptAmounts() {
+        for (label in listOf("혜택보기", "혜택 보기 버튼", "포인트 적립", "네이버페이 포인트 적립하기",
+            "N Pay 10원 적립 혜택보기", "10P 적립", "10원 적립", "포인트 10원 적립", "혜택보기\n+10원",
+            "10원 혜택 보기", "1,000원 받기", "포인트 모으기", "혜택 보기 10원 적립")) {
+            assertTrue(label, isRewardAction(label))
+            assertFalse(label, needsOwnerForButton(label, confirm = true))
+        }
+        assertFalse(protectedPane("N Pay 혜택"))
+        assertTrue(protectedPane("N Pay 결제"))
+        assertTrue(protectedPane("Pay"))
+        assertTrue(needsOwnerForButton("10원", confirm = true))
+        assertFalse(needsOwnerForButton("10원", confirm = true, rewardGroup = true))
+    }
+
+    @Test fun ordinaryPromptsFollowTheSwitch() {
+        for (label in listOf("확인", "신청하기", "제출", "등록", "OK", "YES", "Confirm", "Submit")) {
+            assertTrue(label, needsOwnerForButton(label, confirm = true))
+            assertFalse(label, needsOwnerForButton(label, confirm = false))
+        }
+    }
+
+    @Test fun sponsorNamesCanPrecedeClickCreditsWithoutHidingConditions() {
+        for (label in listOf("테스트 상점 · N 클릭 15원 혜택보기", "클릭 15원", "N 클릭 10원 혜택 보기", "클릭 100원")) {
+            assertTrue(label, isRewardAction(label))
+            assertNull(buttonRisk(label, true))
+        }
+        for (label in listOf("결제하고 N 클릭 15원 혜택보기", "클릭 15원 포인트 사용", "송금 후 클릭 15원",
+            "알림받기 클릭 15원 혜택보기", "가입 후 클릭 15원", "클릭 1500원 혜택보기", "상품 90원 N 클릭 15원")) {
+            assertFalse(label, isRewardAction(label))
+            assertNotNull(label, buttonRisk(label, false))
+        }
+    }
+
+    @Test fun visualProofNeedsOneConsistentCreditAndAnUnconditionalRewardCue() {
+        assertTrue(verifiedRewardRow("N 클릭 15원\n혜택 보기", emptyList()))
+        assertTrue(verifiedRewardRow("15 원", listOf("포인트 받기")))
+        assertTrue(verifiedRewardRow("N 클릭 15원", listOf("15원")))
+        assertTrue(verifiedRewardRow("포인트 받기 100원", emptyList()))
+        for (label in listOf("15원", "0원 혜택보기", "포인트 받기 101원", "클릭 1,000원", "포인트 15원 사용하기",
+            "10원 15원 혜택보기", "클릭하고 15원 결제", "송금 후 15원 적립", "회원가입 후 15원 적립",
+            "클릭 15원 알림 받기", "혜택보기", "혜택보기 1.5원", "-15원 포인트 받기", "포인트 보내기 15원 적립",
+            "클릭 15원 결제", "포인트 15원 사용 혜택보기", "클릭 15원 알 수 없는 조건")) {
+            assertFalse(label, verifiedRewardRow(label, emptyList()))
+        }
+        for (hint in listOf("30원","구매하기","포인트 사용","혜택 보기 약관 동의","Login","Transfer","카드 등록")) {
+            assertFalse(hint, verifiedRewardRow("클릭 15원 혜택보기", listOf(hint)))
+        }
+    }
+
+    @Test fun benefitFeedsSeparateLabelsFromPricesAndOptIns() {
+        for (label in listOf("테스트 상점 - 마음을 전하는 연말선물은 혜택보기", "클릭하고 15원 받기", "클릭 시 10원 적립")) {
+            assertTrue(label, isRewardAction(label))
+            assertNull(buttonRisk(label, true))
+        }
+        for (label in listOf("포인트 1,234원 · 머니 500원", "N Pay 포인트 2,000원", "스토어 알림받고 100원 받기")) {
+            assertFalse(label, isRewardAction(label))
+            assertEquals(label, ControlRisk.READOUT, buttonRisk(label, false))
+        }
+        assertEquals(ControlRisk.AMOUNT, buttonRisk("상품 1,000원", false))
+        assertFalse(protectedResource("naver_pay_benefits"))
+        assertTrue(protectedResource("naver_pay_payment_confirm"))
+        assertTrue(protectedResource("btn_pay"))
+        for (label in listOf("약관 동의하고 혜택보기", "로그인 후 혜택보기", "유료 가입하고 혜택보기", "구매하고 15원 받기")) {
+            assertFalse(label, isRewardAction(label))
+            assertEquals(label, ControlRisk.PROTECTED, buttonRisk(label, false))
+        }
+    }
+
+    @Test fun rewardWordsNeverExcuseATransactionOrAuthorization() {
+        for (label in listOf("1,000원 결제 후 10원 적립", "포인트 사용", "포인트 전환", "머니 충전", "포인트 보내기",
+            "로그인하고 혜택보기", "권한 허용", "송금", "카드 등록", "삭제", "결제하기", "구매하기",
+            "인증 후 적립", "허용", "승인", "동의", "Pay", "Use points", "Transfer", "Allow", "Sign in")) {
+            assertFalse(label, isRewardAction(label))
+            assertTrue(label, needsOwnerForButton(label, confirm = false, rewardGroup = true))
+        }
+    }
+}

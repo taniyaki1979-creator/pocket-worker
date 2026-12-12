@@ -1,0 +1,173 @@
+package dev.pocketworker.agent.core.network
+
+import dev.pocketworker.agent.R
+import dev.pocketworker.agent.tr
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.os.IBinder
+import android.os.PowerManager
+import dev.pocketworker.agent.core.SecureStore
+import dev.pocketworker.agent.core.agent.AgentEngine
+import dev.pocketworker.agent.ui.MainActivity
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+
+class WorkerForegroundService : Service() {
+    companion object {
+        val logs = MutableStateFlow<List<String>>(emptyList())
+        val running = MutableStateFlow(false)
+        val timeline = MutableStateFlow<List<JSONObject>>(emptyList())
+        val activeStep = MutableStateFlow<Int?>(null)
+        val connected = MutableStateFlow(false)
+        internal val connectionIssue = MutableStateFlow<RelayIssue?>(null)
+        private const val channel = "worker-session"
+        private const val notificationId = 80
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var connection: Job? = null
+    @Volatile private var currentEngine: AgentEngine? = null
+    private fun progress(frame: JSONObject) {
+        val now = System.currentTimeMillis()
+        timeline.update { old ->
+            val same = old.takeIf { it.lastOrNull()?.optString("commandId") == frame.getString("commandId") }.orEmpty()
+            val entry = JSONObject().put("commandId",frame.getString("commandId")).put("step",frame.getInt("step")).put("state",frame.getString("state"))
+                .put("display_status",frame.getString("display_status")).put("at",now).put("elapsed_ms",now-(same.lastOrNull()?.optLong("at") ?: now))
+            (same + entry).takeLast(48)
+        }
+        activeStep.value = frame.getInt("step")
+    }
+    private fun log(message: String) { logs.update { (it + message).takeLast(60) } }
+    override fun onCreate() {
+        super.onCreate()
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel(channel,tr(R.string.worker_channel),NotificationManager.IMPORTANCE_LOW))
+        scope.launch(Dispatchers.Main.immediate) {
+            activeStep.collect { step ->
+                if (running.value) manager.notify(notificationId, notification(step))
+            }
+        }
+    }
+    private fun notification(step: Int?): Notification {
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val open = PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java),flags)
+        val stop = PendingIntent.getService(this,1,Intent(this,WorkerForegroundService::class.java).setAction("STOP"),flags)
+        return Notification.Builder(this,channel).setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(tr(R.string.app_name))
+            .setContentText(if (step != null && step > 0) tr(R.string.worker_step,step) else tr(R.string.worker_notification))
+            .setOnlyAlertOnce(true).setOngoing(true).setContentIntent(open)
+            .addAction(Notification.Action.Builder(null,tr(R.string.stop),stop).build()).build()
+    }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "STOP") {
+            val store = SecureStore(this)
+            store.putAll(mapOf("worker.pausedFor" to RelayApi(store).pairedDeviceId(), "worker.pauseReason" to ""))
+            connectionIssue.value = null
+            val engine = currentEngine
+            if (engine != null) engine.stopFromWorker() else {
+                val lastId = JSONObject(store.get("relay.ledger","{}")).optString("id")
+                if (lastId.isNotBlank()) store.put("relay.localStop",lastId)
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        startForeground(notificationId,notification(activeStep.value))
+        if (connection?.isActive == true) return START_STICKY
+        val store = SecureStore(this)
+        val device = RelayApi(store).pairedDeviceId()
+        if (device.isEmpty() || store.get("worker.pausedFor") == device) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        connectionIssue.value = null
+        running.value = true
+        connection = scope.launch {
+            val networks = runCatching { RelayNetworks(getSystemService(ConnectivityManager::class.java)) }
+                .onFailure { log("NetworkCallback " + RelayDiagnostics.describe(it)) }.getOrNull()
+            try {
+                RelayClient(RelayApi(store)).run(::log, state = { online, issue ->
+                    if (isActive) {
+                        connected.value = online
+                        connectionIssue.value = issue
+                    }
+                }, network = networks?.current, transport = { networks?.transport() ?: "UNKNOWN" }) { ws, frames ->
+                    runWorkerCommands(frames, { msg -> AgentEngine(store, msg, ws::send, ::log, progress = ::progress) }) { engine ->
+                        currentEngine = engine
+                        val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"PocketWorker:job")
+                        try {
+                            if (engine.persistentDirect) lock.acquire() else lock.acquire(15 * 60_000L)
+                            engine.run()
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { log(e.message?.take(120) ?: tr(R.string.job_end)) }
+                        finally {
+                            currentEngine = null
+                            activeStep.value = null
+                            if (lock.isHeld) lock.release()
+                        }
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: RelayStopped) {
+                if (isActive && device == RelayApi(store).pairedDeviceId()) {
+                    store.putAll(mapOf("worker.pausedFor" to device, "worker.pauseReason" to e.issue.name))
+                    connectionIssue.value = e.issue
+                    log(tr(e.issue.description))
+                }
+            }
+            catch (e: Exception) { log(tr(R.string.session_end) + " · " + RelayDiagnostics.describe(e)) }
+            finally {
+                runCatching { networks?.close() }
+                if (isActive) stopSelf()
+            }
+        }
+        return START_STICKY
+    }
+    override fun onDestroy() {
+        dev.pocketworker.agent.core.accessibility.AgentAccessibilityService.current?.endSession()
+        running.value = false
+        connected.value = false
+        activeStep.value = null
+        scope.cancel()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
+    }
+    override fun onBind(intent: Intent?): IBinder? = null
+}
+
+internal suspend fun runWorkerCommands(frames: ReceiveChannel<String>, create: (JSONObject) -> AgentEngine,
+                                       execute: suspend (AgentEngine) -> Unit) = coroutineScope {
+    val routed = ConcurrentHashMap<String, AgentEngine>()
+    val ready = Channel<AgentEngine>(1)
+    val executing = java.util.concurrent.atomic.AtomicReference<AgentEngine?>()
+    val runner = launch {
+        for (engine in ready) {
+            executing.set(engine)
+            try { execute(engine) }
+            finally { routed.remove(engine.id, engine); executing.set(null) }
+        }
+    }
+    try {
+        for (raw in frames) {
+            val message = JSONObject(raw)
+            val kind = message.optString("type")
+            if (kind == "ERROR") { executing.get()?.receive(message); continue }
+            val id = message.optString("commandId")
+            if (id.isEmpty()) continue
+            val engine = routed[id]
+            if (engine != null) { engine.receive(message); continue }
+            if (kind !in setOf("COMMAND","RESUME","RESUME_DIRECT","CANCEL","APPROVAL_DECISION","INPUT_ANSWER")) continue
+            val next = create(message)
+            routed[id] = next
+            if (ready.trySend(next).isFailure) throw IOException(tr(R.string.buffer_full))
+        }
+    } finally { ready.cancel(); runner.cancelAndJoin() }
+}
